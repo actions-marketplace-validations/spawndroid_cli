@@ -19,10 +19,17 @@ import {
   DEFAULT_TIMEOUT_SECONDS,
   SPEC_FILE,
   SpecError,
+  TIMEOUT_FLAG_ERROR,
   loadSpec,
+  parseSeconds,
+  runTimeoutFlag,
+  waitForRunnerSeconds as waitForRunnerFrom,
 } from "./config.mjs"
 import { runInit } from "./init.mjs"
 import { EXIT_INFRA, EXIT_PASSED, executeRun, jobSummary, sessionEnv } from "./run.mjs"
+import { resolveApk } from "./apk.mjs"
+import { runPrBot } from "./pr-bot.mjs"
+import { runSchedule } from "./schedule.mjs"
 
 const API_KEY = process.env.SPAWNDROID_API_KEY?.trim()
 const API_URL = (
@@ -33,22 +40,27 @@ const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8")
 ).version
 
-const HELP = `spawndroid — run Android tests on hosted devices
+const HELP = `spawndroid: run Android tests on hosted devices
 
 Usage:
   spawndroid init [--app <apk>] [--command <cmd>] [--report <xml>] [--profile <id>]
   spawndroid check [--config <path>]
-  spawndroid run [--config <path>] [--profile <id>] [--timeout <seconds>] [-- <command…>]
+  spawndroid run [--config <path>] [--profile <id>] [--timeout <600|10m|1h>]
+                 [--wait-for-runner <seconds>] [-- <command…>]
+  spawndroid run <app.apk|glob> [--smoke <seconds>] [--comment] [-- <command…>]
   spawndroid upload <app.apk> [--json]
   spawndroid start --app <slug> [--profile <id>] [--json]
   spawndroid wait <sessionId> [--timeout <seconds>] [--json]
   spawndroid report <sessionId> --result passed|failed
+  spawndroid schedule create|list|pause|resume|delete   (spawndroid schedule for help)
   spawndroid --version
 
 Environment:
   SPAWNDROID_API_KEY   workspace API key with upload scope (required)
   SPAWNDROID_URL       console origin (default https://app.spawndroid.io)
   SPAWNDROID_CONFIG    spec path (default spawndroid.yaml)
+  SPAWNDROID_WAIT_FOR_RUNNER
+                       seconds \`run\` waits for a busy runner to free up (default 0, off)
 
 Exit codes:
   0 tests passed   1 tests failed   2 infrastructure or setup failed
@@ -58,6 +70,8 @@ Examples:
   npx spawndroid check
   npx spawndroid run
   npx spawndroid run app-debug.apk -- npx wdio run wdio.conf.js
+  npx spawndroid run app-debug.apk --comment     # smoke test, result on the PR
+  npx spawndroid schedule create --name nightly --app checkout --daily 09:00 --timezone Europe/Berlin
 `
 
 function fail(message, code = EXIT_INFRA) {
@@ -68,7 +82,7 @@ function fail(message, code = EXIT_INFRA) {
 function api() {
   if (!API_KEY) {
     throw new SpecError([
-      "SPAWNDROID_API_KEY is not set — create a key in API & CI/CD → API keys (upload scope)",
+      `SPAWNDROID_API_KEY is not set; create a key with the upload scope at ${API_URL}/dashboard/settings/api`,
     ])
   }
   return createApi({
@@ -82,11 +96,13 @@ function specPathOf(values) {
   return resolve(values.config ?? process.env.SPAWNDROID_CONFIG ?? SPEC_FILE)
 }
 
-async function writeGitHubOutputs({ sessionId, result, runUrl }) {
+async function writeGitHubOutputs({ sessionId, result, runUrl, status }) {
   const file = process.env.GITHUB_OUTPUT
-  if (!file || !sessionId) return
-  const lines = [`session-id=${sessionId}`, `result=${result}`]
+  if (!file) return
+  const lines = status ? [`status=${status.replaceAll("_", "-")}`] : []
+  if (sessionId) lines.push(`session-id=${sessionId}`, `result=${result}`)
   if (runUrl) lines.push(`run-url=${runUrl}`)
+  if (lines.length === 0) return
   await appendFile(file, `${lines.join("\n")}\n`)
 }
 
@@ -157,7 +173,7 @@ async function main() {
     const spec = loadSpec(specPath)
     if (!API_KEY) {
       console.error(
-        "spawndroid: SPAWNDROID_API_KEY is not set — create a key in API & CI/CD → API keys (upload scope)"
+        `spawndroid: SPAWNDROID_API_KEY is not set; create a key with the upload scope at ${API_URL}/dashboard/settings/api`
       )
       return EXIT_INFRA
     }
@@ -185,37 +201,76 @@ async function main() {
       config: { type: "string" },
       profile: { type: "string" },
       timeout: { type: "string" },
+      "wait-for-runner": { type: "string" },
+      smoke: { type: "string" },
+      comment: { type: "boolean", default: false },
     })
     if (!parsed.ok) return fail(parsed.error.message)
     const { values, positionals } = parsed.value
+    const smoke = values.smoke === undefined ? 30 : Number(values.smoke)
+    if (!Number.isInteger(smoke) || smoke < 10 || smoke > 300) {
+      return fail("--smoke must be whole seconds between 10 and 300")
+    }
+    const waitForRunnerSeconds = waitForRunnerFrom(values["wait-for-runner"])
+    if (Number.isNaN(waitForRunnerSeconds)) {
+      return fail("--wait-for-runner must be whole seconds, 0 or more")
+    }
+
+    const timeoutFlag =
+      values.timeout === undefined ? null : runTimeoutFlag(values.timeout)
+    if (values.timeout !== undefined && timeoutFlag === null) {
+      return fail(TIMEOUT_FLAG_ERROR)
+    }
 
     let spec
     let specDir
+    let appError = null
     if (positionals.length > 0) {
-      const timeout = values.timeout ? Number(values.timeout) : DEFAULT_TIMEOUT_SECONDS
+      const timeout = timeoutFlag ?? DEFAULT_TIMEOUT_SECONDS
+      const apk = await resolveApk(positionals[0], process.cwd())
+      if (apk.error && !values.comment) return fail(apk.message)
+      appError = apk.error ?? null
       spec = {
         version: 1,
-        app: positionals[0],
+        app: apk.path ?? positionals[0],
         profile: values.profile ?? null,
         command: commandArgs,
+        // No command: open the app and check it stays up.
+        smoke: commandArgs.length === 0 ? smoke : null,
         fixtures: [],
         report: null,
         timeout,
       }
       specDir = process.cwd()
-      if (commandArgs.length === 0) {
-        return fail("run <app.apk> requires a command after --")
-      }
     } else {
       const specPath = specPathOf(values)
       spec = loadSpec(specPath)
       specDir = dirname(specPath)
       if (values.profile) spec.profile = values.profile
-      if (values.timeout) spec.timeout = Number(values.timeout)
+      if (timeoutFlag !== null) spec.timeout = timeoutFlag
       if (commandArgs.length > 0) spec.command = commandArgs
     }
 
-    const outcome = await executeRun({ spec, specDir, api: api() })
+    if (values.comment) {
+      const outcome = await runPrBot({
+        spec,
+        specDir,
+        apiKey: API_KEY,
+        baseUrl: API_URL,
+        api: API_KEY ? api() : null,
+        waitForRunnerSeconds,
+        appError,
+        writeSummary: async (text) => {
+          const file = process.env.GITHUB_STEP_SUMMARY
+          if (file) await appendFile(file, text)
+        },
+      })
+      await writeGitHubOutputs(outcome)
+      if (outcome.runUrl) console.error(`run: ${outcome.runUrl}`)
+      return outcome.exitCode
+    }
+
+    const outcome = await executeRun({ spec, specDir, api: api(), waitForRunnerSeconds })
     await writeGitHubOutputs(outcome)
     await writeJobSummary(outcome)
     if (outcome.runUrl) console.error(`run: ${outcome.runUrl}`)
@@ -263,8 +318,12 @@ async function main() {
     const { values, positionals } = parsed.value
     if (!positionals[0]) return fail("wait requires a session id")
     const sessionId = positionals[0]
+    const waitSeconds = parseSeconds(values.timeout)
+    if (waitSeconds === null) {
+      return fail("--timeout must be seconds (or 10m, 1h), more than 0")
+    }
     const client = api()
-    const deadline = Date.now() + Number(values.timeout) * 1000
+    const deadline = Date.now() + waitSeconds * 1000
     for (;;) {
       const view = await client.getSession(sessionId)
       if (view?.state === "ready") {
@@ -284,7 +343,7 @@ async function main() {
         return fail(`session failed: ${view.errorCode ?? view.error ?? "unknown"}`)
       }
       if (Date.now() > deadline) {
-        return fail(`timed out after ${values.timeout}s waiting for ${sessionId}`)
+        return fail(`timed out after ${waitSeconds}s waiting for ${sessionId}`)
       }
       await new Promise((done) => setTimeout(done, 5000))
     }
@@ -301,6 +360,15 @@ async function main() {
     await api().endSession(positionals[0], values.result)
     console.log(`reported ${values.result} for ${positionals[0]}`)
     return EXIT_PASSED
+  }
+
+  if (command === "schedule") {
+    // Help needs no key; every other subcommand calls the API.
+    const sub = argv[1]
+    return runSchedule(argv.slice(1), {
+      api: sub && sub !== "help" && sub !== "--help" ? api() : null,
+      consoleUrl: API_URL,
+    })
   }
 
   return fail(`unknown command: ${command}\n\n${HELP}`)
